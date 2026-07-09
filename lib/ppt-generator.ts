@@ -91,12 +91,6 @@ export async function buildPptxWithText(
     const barH = isMinimal ? 1.2 : 2.3;
     const barY = SLIDE_H - barH;
 
-    pptxSlide.addShape('rect', {
-      x: 0, y: barY, w: SLIDE_W, h: barH,
-      fill: { color: '000000', transparency: 30 },
-      line: { width: 0 },
-    });
-
     // ── Title ──────────────────────────────────────────────────────────────────
     if (slide.title) {
       const titleY = barY + 0.1;

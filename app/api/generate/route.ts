@@ -7,16 +7,23 @@ import {
   VALID_LANGUAGE_MODEL_IDS,
   DEFAULT_LANGUAGE_MODEL_ID,
 } from '@/lib/models';
+import { getApiAccess } from '@/lib/api-auth';
+import { getRequestOpenAIApiKey } from '@/lib/request-openai';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
+import {
+  normalizeDocumentContext,
+  normalizePrompt,
+  ValidationError,
+} from '@/lib/presentation-validation';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 120;
 
 export async function POST(request: NextRequest) {
-  // Rate limit: 10 plan requests / 10 min per IP (planning is cheap)
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`plan:${ip}`, 10, 10 * 60 * 1000);
+  const access = await getApiAccess(request);
+  const rl = checkRateLimit(`plan:${access?.mode === 'api-key' ? ip : access?.userId ?? ip}`, 10, 10 * 60 * 1000);
   if (!rl.ok) {
     return new Response(
       formatSSE({
@@ -37,43 +44,38 @@ export async function POST(request: NextRequest) {
     prompt?: unknown;
     languageModel?: unknown;
     documentContext?: unknown;
+    openaiApiKey?: unknown;
+    openai_api_key?: unknown;
   };
   try {
     body = await request.json();
   } catch {
-    return new Response(
-      formatSSE({ type: 'error', message: 'Invalid JSON in request body' }),
-      { status: 400, headers: { 'Content-Type': 'text/event-stream' } },
-    );
+    return new Response(formatSSE({ type: 'error', message: 'Invalid JSON in request body' }), {
+      status: 400,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
   }
 
-  const prompt = body?.prompt;
-  if (typeof prompt !== 'string' || !prompt.trim()) {
-    return new Response(
-      formatSSE({ type: 'error', message: 'กรุณาระบุ prompt ที่ต้องการ' }),
-      { status: 400, headers: { 'Content-Type': 'text/event-stream' } },
-    );
-  }
-  if (prompt.length > 10000) {
-    return new Response(
-      formatSSE({ type: 'error', message: 'Prompt ยาวเกินไป (สูงสุด 10000 ตัวอักษร)' }),
-      { status: 400, headers: { 'Content-Type': 'text/event-stream' } },
-    );
+  let prompt: string;
+  let documentContext: string | undefined;
+  try {
+    prompt = normalizePrompt(body.prompt);
+    documentContext = normalizeDocumentContext(body.documentContext);
+  } catch (error) {
+    const message = error instanceof ValidationError ? error.message : 'Invalid request body';
+    return new Response(formatSSE({ type: 'error', message }), {
+      status: 400,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
   }
 
-  const rawLangModel = body?.languageModel;
-  const languageModel: string =
-    typeof rawLangModel === 'string' && VALID_LANGUAGE_MODEL_IDS.includes(rawLangModel)
-      ? rawLangModel
+  const languageModel =
+    typeof body.languageModel === 'string' && VALID_LANGUAGE_MODEL_IDS.includes(body.languageModel)
+      ? body.languageModel
       : DEFAULT_LANGUAGE_MODEL_ID;
-
-  const documentContext =
-    typeof body?.documentContext === 'string' && body.documentContext.trim()
-      ? body.documentContext.trim().slice(0, 20000)
-      : undefined;
+  const openaiApiKey = getRequestOpenAIApiKey(request, body);
 
   const encoder = new TextEncoder();
-
   const stream = new ReadableStream({
     async start(controller) {
       const enqueue = (event: SSEEvent) => {
@@ -85,7 +87,6 @@ export async function POST(request: NextRequest) {
       };
 
       try {
-        // ── Research step ────────────────────────────────────────────────────
         enqueue({
           type: 'progress',
           step: 'researching',
@@ -93,18 +94,17 @@ export async function POST(request: NextRequest) {
           percent: 0,
         });
 
-        const webResearch = await researchTopic(prompt.trim());
+        const webResearch = await researchTopic(prompt, openaiApiKey);
 
         enqueue({
           type: 'progress',
           step: 'researching',
           detail: webResearch
-            ? 'ค้นหาข้อมูลสำเร็จ — กำลังวางแผนสไลด์...'
-            : 'ค้นหาข้อมูลไม่สำเร็จ — ดำเนินการต่อ...',
+            ? 'ค้นหาข้อมูลสำเร็จ กำลังวางแผนสไลด์...'
+            : 'ค้นหาข้อมูลไม่สำเร็จ ดำเนินการต่อ...',
           percent: 40,
         });
 
-        // ── Planning step ─────────────────────────────────────────────────────
         enqueue({
           type: 'progress',
           step: 'planning',
@@ -112,7 +112,13 @@ export async function POST(request: NextRequest) {
           percent: 50,
         });
 
-        const plan = await planPresentation(prompt.trim(), languageModel, documentContext, webResearch);
+        const plan = await planPresentation(
+          prompt,
+          languageModel,
+          documentContext,
+          webResearch,
+          openaiApiKey,
+        );
 
         enqueue({
           type: 'progress',
@@ -120,13 +126,9 @@ export async function POST(request: NextRequest) {
           detail: `วางแผนสำเร็จ: "${plan.presentationTitle}" (${plan.slides.length} สไลด์)`,
           percent: 100,
         });
-
-        // Send the plan to the frontend for review before image generation
         enqueue({ type: 'plan_ready', plan });
-
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message : 'เกิดข้อผิดพลาดที่ไม่ทราบสาเหตุ';
+        const message = error instanceof Error ? error.message : 'เกิดข้อผิดพลาดที่ไม่ทราบสาเหตุ';
         enqueue({ type: 'error', message });
       } finally {
         controller.close();

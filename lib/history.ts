@@ -13,6 +13,7 @@ export interface HistorySlide {
   title: string;
   bulletPoints: string[];
   imageBase64: string;
+  imagePrompt?: string;
   speakerNotes?: string;
 }
 
@@ -22,9 +23,13 @@ export interface PresentationRecord {
   title: string;
   slideCount: number;
   visualStyle: string;
+  languageModel?: string;
+  imageModel?: string;
   pptxBuffer: ArrayBuffer;   // stored as ArrayBuffer, converted to/from Blob at boundaries
   slides: HistorySlide[];
 }
+
+type PresentationRecordInput = Omit<PresentationRecord, 'pptxBuffer'> & { pptxBlob: Blob };
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -55,10 +60,7 @@ export async function listRecords(): Promise<PresentationRecord[]> {
   });
 }
 
-export async function addRecord(
-  record: Omit<PresentationRecord, 'pptxBuffer'> & { pptxBlob: Blob },
-  onCloudSaved?: (cloudId: string) => void,
-): Promise<void> {
+export async function upsertRecord(record: PresentationRecordInput): Promise<void> {
   const pptxBuffer = await record.pptxBlob.arrayBuffer();
   const storedRecord: PresentationRecord = {
     id: record.id,
@@ -66,6 +68,8 @@ export async function addRecord(
     title: record.title,
     slideCount: record.slideCount,
     visualStyle: record.visualStyle,
+    languageModel: record.languageModel,
+    imageModel: record.imageModel,
     pptxBuffer,
     slides: record.slides,
   };
@@ -74,7 +78,7 @@ export async function addRecord(
 
   // Prune if needed (keep newest MAX_RECORDS - 1, then add new one)
   const existing = await listRecords();
-  if (existing.length >= MAX_RECORDS) {
+  if (!existing.some((item) => item.id === record.id) && existing.length >= MAX_RECORDS) {
     const toDelete = existing.slice(MAX_RECORDS - 1); // oldest ones
     const txDel = db.transaction(STORE_NAME, 'readwrite');
     const store = txDel.objectStore(STORE_NAME);
@@ -91,6 +95,24 @@ export async function addRecord(
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
+}
+
+export async function addRecord(
+  record: PresentationRecordInput,
+  onCloudSaved?: (cloudId: string) => void,
+): Promise<void> {
+  await upsertRecord(record);
+  const storedRecord: PresentationRecord = {
+    id: record.id,
+    createdAt: record.createdAt,
+    title: record.title,
+    slideCount: record.slideCount,
+    visualStyle: record.visualStyle,
+    languageModel: record.languageModel,
+    imageModel: record.imageModel,
+    pptxBuffer: await record.pptxBlob.arrayBuffer(),
+    slides: record.slides,
+  };
 
   // Non-blocking cloud sync — silently ignored when user is not logged in
   import('./cloud-history').then(({ saveToCloud }) => {
@@ -100,8 +122,28 @@ export async function addRecord(
       visualStyle: record.visualStyle,
       pptxBlob: record.pptxBlob,
       slides: record.slides,
-    }).then((cloudId) => {
-      if (cloudId && onCloudSaved) onCloudSaved(cloudId);
+    }).then(async (cloudId) => {
+      if (cloudId) {
+        try {
+          const latestStoredRecord = (await listRecords()).find((item) => item.id === record.id)
+            ?? storedRecord;
+          const db2 = await openDb();
+          const tx = db2.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          store.delete(record.id);
+          store.put({
+            ...latestStoredRecord,
+            id: cloudId,
+          });
+          await new Promise<void>((res, rej) => {
+            tx.oncomplete = () => res();
+            tx.onerror = () => rej(tx.error);
+          });
+        } catch (e) {
+          console.error('Failed to update local ID to cloud ID:', e);
+        }
+        if (onCloudSaved) onCloudSaved(cloudId);
+      }
     }).catch(() => { /* cloud sync failures are non-fatal */ });
   }).catch(() => { /* module load failure is non-fatal */ });
 }

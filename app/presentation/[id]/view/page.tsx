@@ -3,6 +3,9 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react';
 import { use } from 'react';
 import { useSession } from 'next-auth/react';
+import { Bookmark, ChevronLeft, ChevronRight, MessageSquare, PanelLeft, Play, QrCode, Trash2, UserRound } from 'lucide-react';
+import { AppDialog } from '@/components/ui/dialog';
+import { ThemeToggle } from '@/components/ThemeToggle';
 
 interface Slide {
   id: string;
@@ -28,7 +31,6 @@ interface PresentationMeta {
   title: string;
   slide_count: number;
   visual_style: string;
-  share_token: string | null;
 }
 
 interface QuizAnswerResult {
@@ -74,9 +76,8 @@ export default function PresentationViewPage({
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState('');
   const [isOwner, setIsOwner] = useState(false);
-
-  // Polling + visibility
-  const [commentsVisible, setCommentsVisible] = useState(true);
+  const [mobilePanel, setMobilePanel] = useState<'slides' | 'comments' | null>(null);
+  const [actionError, setActionError] = useState('');
 
   // Fullscreen presenter
   const [isPresenting, setIsPresenting] = useState(false);
@@ -98,6 +99,13 @@ export default function PresentationViewPage({
   const commentsEndRef = useRef<HTMLDivElement | null>(null);
 
   const isLoggedIn = !!session?.user;
+  const commentsVisible = !isPresenting;
+  const commentEndpoint = token
+    ? `/api/presentation/${presentationId}/comments?token=${encodeURIComponent(token)}`
+    : `/api/presentation/${presentationId}/comments`;
+  const quizEndpoint = token
+    ? `/api/presentation/${presentationId}/quiz-response?token=${encodeURIComponent(token)}`
+    : `/api/presentation/${presentationId}/quiz-response`;
 
   const displayedSlides = useMemo(
     () => (bookmarkFilter ? slides.filter((s) => bookmarkedSlides.has(s.slide_number)) : slides),
@@ -116,36 +124,55 @@ export default function PresentationViewPage({
   useEffect(() => {
     async function init() {
       setIsLoading(true);
-      const url = `/api/presentation/${presentationId}${token ? `?token=${token}` : ''}`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        setError(data.error ?? 'ไม่พบ Presentation');
+      try {
+        const url = `/api/presentation/${presentationId}${token ? `?token=${token}` : ''}`;
+        const res = await fetch(url);
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setError(data.error ?? 'ไม่พบงานนำเสนอ');
+          return;
+        }
+        const { meta: m, slides: s, isOwner: o } = await res.json();
+        setMeta(m);
+        setSlides(s ?? []);
+        setIsOwner(!!o);
+      } catch {
+        setError('เชื่อมต่อเพื่อเปิดงานนำเสนอไม่ได้');
+      } finally {
         setIsLoading(false);
-        return;
       }
-      const { meta: m, slides: s, isOwner: o } = await res.json();
-      setMeta(m);
-      setSlides(s ?? []);
-      setIsOwner(!!o);
-      setIsLoading(false);
     }
-    init();
+    void init();
   }, [presentationId, token]);
 
   // Load bookmarks once user is known and presentation is loaded
   useEffect(() => {
-    if (!isLoggedIn || isLoading) return;
+    if (!isLoggedIn || !isOwner || isLoading) return;
     fetch(`/api/presentation/${presentationId}/bookmarks`)
       .then((r) => (r.ok ? r.json() : { bookmarkedSlides: [] }))
       .then((data: { bookmarkedSlides: number[] }) => setBookmarkedSlides(new Set(data.bookmarkedSlides)))
       .catch(() => { /* non-fatal */ });
-  }, [isLoggedIn, isLoading, presentationId]);
+  }, [isLoggedIn, isOwner, isLoading, presentationId]);
 
   // Load comments when slide changes
   useEffect(() => {
-    if (!isLoading && currentSlide) loadComments(currentSlide.slide_number);
-  }, [currentIndex, isLoading, currentSlide, loadComments]);
+    if (isLoading || !currentSlide) return;
+
+    let cancelled = false;
+
+    async function run() {
+      const url = `/api/presentation/${presentationId}/comments?slideNumber=${currentSlide.slide_number}${token ? `&token=${token}` : ''}`;
+      const res = await fetch(url);
+      if (res.ok && !cancelled) {
+        setComments(await res.json());
+      }
+    }
+
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoading, currentSlide, presentationId, token]);
 
   // Poll for new comments every 8s — gated by commentsVisible
   useEffect(() => {
@@ -160,10 +187,6 @@ export default function PresentationViewPage({
   }, [comments]);
 
   // Sync presenter mode with comments visibility — no polling during presentation
-  useEffect(() => {
-    setCommentsVisible(!isPresenting);
-  }, [isPresenting]);
-
   // Keyboard navigation + presenter toggles
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -183,16 +206,21 @@ export default function PresentationViewPage({
   const handleSubmitComment = async () => {
     if (!newComment.trim() || isSubmitting || !currentSlide) return;
     setIsSubmitting(true);
+    setActionError('');
     try {
-      const res = await fetch(`/api/presentation/${presentationId}/comments`, {
+      const res = await fetch(commentEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ slideNumber: currentSlide.slide_number, content: newComment.trim() }),
       });
       if (res.ok) {
         setNewComment('');
-        loadComments(currentSlide.slide_number);
+        void loadComments(currentSlide.slide_number);
+      } else {
+        setActionError('ส่งความคิดเห็นไม่สำเร็จ กรุณาลองอีกครั้ง');
       }
+    } catch {
+      setActionError('เชื่อมต่อเพื่อส่งความคิดเห็นไม่ได้');
     } finally {
       setIsSubmitting(false);
     }
@@ -218,14 +246,20 @@ export default function PresentationViewPage({
   const handleShowQR = async () => {
     if (qrLoading) return;
     setQrLoading(true);
+    setActionError('');
     try {
       const res = await fetch(`/api/presentation/${presentationId}/share-token`, { method: 'POST' });
-      if (!res.ok) return;
-      const { shareUrl } = await res.json() as { shareToken: string; shareUrl: string };
+      if (!res.ok) {
+        setActionError('สร้าง QR code ไม่สำเร็จ กรุณาลองอีกครั้ง');
+        return;
+      }
+      const { shareUrl } = await res.json() as { shareUrl: string };
       const fullUrl = `${window.location.origin}${shareUrl}`;
       const QRCode = (await import('qrcode')).default;
       const dataUrl = await QRCode.toDataURL(fullUrl, { width: 256, margin: 2 });
       setQrDataUrl(dataUrl);
+    } catch {
+      setActionError('เชื่อมต่อเพื่อสร้าง QR code ไม่ได้');
     } finally {
       setQrLoading(false);
     }
@@ -235,7 +269,7 @@ export default function PresentationViewPage({
     if (!currentSlide || quizAnswers[currentSlide.slide_number]) return;
     // Optimistic — but we need the API response to know correctness
     try {
-      const res = await fetch(`/api/presentation/${presentationId}/quiz-response`, {
+      const res = await fetch(quizEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ slideNumber: currentSlide.slide_number, answer }),
@@ -246,12 +280,16 @@ export default function PresentationViewPage({
           ...prev,
           [currentSlide.slide_number]: { answer, isCorrect: data.isCorrect, correctAnswer: data.correctAnswer },
         }));
+      } else {
+        setActionError('บันทึกคำตอบไม่สำเร็จ กรุณาลองอีกครั้ง');
       }
-    } catch { /* non-fatal */ }
+    } catch {
+      setActionError('เชื่อมต่อเพื่อบันทึกคำตอบไม่ได้');
+    }
   };
 
   const handleToggleBookmark = async (slideNumber: number) => {
-    if (!isLoggedIn) return;
+    if (!isLoggedIn || !isOwner) return;
     // Optimistic
     const wasBookmarked = bookmarkedSlides.has(slideNumber);
     setBookmarkedSlides((prev) => {
@@ -282,151 +320,212 @@ export default function PresentationViewPage({
     }
   };
 
+  const currentQuizAnswer = currentSlide ? quizAnswers[currentSlide.slide_number] : undefined;
+  const isQuizSlide = currentSlide?.slide_type === 'quiz';
+  const quizOptions: ReadonlyArray<'A' | 'B' | 'C' | 'D'> = ['A', 'B', 'C', 'D'];
+
+  const renderSlideRail = () => (
+    <div className="prs-viewer-rail-content">
+      {isLoggedIn && isOwner && (
+        <button
+          type="button"
+          onClick={() => setBookmarkFilter((value) => !value)}
+          className={`prs-viewer-filter ${bookmarkFilter ? 'is-active' : ''}`}
+          aria-pressed={bookmarkFilter}
+        >
+          <Bookmark aria-hidden="true" />
+          {bookmarkFilter ? 'เฉพาะบุ๊กมาร์ก' : 'ทุกสไลด์'}
+        </button>
+      )}
+
+      <div className="prs-viewer-thumbnails">
+        {displayedSlides.length === 0 ? (
+          <div className="prs-viewer-panel-empty">ยังไม่มีสไลด์ที่บุ๊กมาร์ก</div>
+        ) : displayedSlides.map((slide) => {
+          const slideIndex = slides.findIndex((item) => item.id === slide.id);
+          const isBookmarked = bookmarkedSlides.has(slide.slide_number);
+          return (
+            <div className="prs-viewer-thumbnail-row" key={slide.id}>
+              <button
+                type="button"
+                className={`prs-viewer-thumbnail ${slideIndex === currentIndex ? 'is-current' : ''}`}
+                onClick={() => {
+                  setCurrentIndex(slideIndex);
+                  setMobilePanel(null);
+                }}
+                aria-label={`เปิดสไลด์ ${slide.slide_number}: ${slide.title}`}
+                aria-current={slideIndex === currentIndex ? 'true' : undefined}
+              >
+                {slide.image_base64 ? (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img src={`data:image/png;base64,${slide.image_base64}`} alt="" draggable={false} />
+                ) : (
+                  <span className="prs-viewer-thumbnail-placeholder">{slide.slide_number}</span>
+                )}
+                <span className="prs-viewer-thumbnail-number">{slide.slide_number}</span>
+              </button>
+              {isLoggedIn && isOwner && (
+                <button
+                  type="button"
+                  className={`prs-viewer-bookmark ${isBookmarked ? 'is-active' : ''}`}
+                  onClick={() => void handleToggleBookmark(slide.slide_number)}
+                  aria-label={isBookmarked ? `เลิกบุ๊กมาร์กสไลด์ ${slide.slide_number}` : `บุ๊กมาร์กสไลด์ ${slide.slide_number}`}
+                  aria-pressed={isBookmarked}
+                >
+                  <Bookmark aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  const renderCommentsPanel = () => (
+    <div className="prs-viewer-comments-content">
+      <div className="prs-viewer-comments-heading">
+        <span>สไลด์ {currentSlide?.slide_number ?? '-'}</span>
+        <span>{comments.length} ความคิดเห็น</span>
+      </div>
+
+      <div className="prs-viewer-comments-list">
+        {comments.length === 0 ? (
+          <div className="prs-viewer-panel-empty">
+            <MessageSquare aria-hidden="true" />
+            <strong>ยังไม่มีความคิดเห็น</strong>
+            <span>เริ่มบทสนทนาเกี่ยวกับสไลด์นี้ได้เลย</span>
+          </div>
+        ) : comments.map((comment) => (
+          <article className="prs-viewer-comment" key={comment.id}>
+            <div className="prs-viewer-comment-meta">
+              {comment.user_avatar ? (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img src={comment.user_avatar} alt="" />
+              ) : (
+                <span className="prs-viewer-comment-avatar"><UserRound aria-hidden="true" /></span>
+              )}
+              <strong>{comment.user_name}</strong>
+              <time dateTime={comment.created_at}>{relativeTime(comment.created_at)}</time>
+            </div>
+            <p>{comment.content}</p>
+          </article>
+        ))}
+        <div ref={commentsEndRef} />
+      </div>
+
+      {isLoggedIn ? (
+        <div className="prs-viewer-comment-composer">
+          <textarea
+            className="prs-textarea"
+            rows={3}
+            value={newComment}
+            onChange={(event) => setNewComment(event.target.value)}
+            placeholder="พิมพ์ความคิดเห็น..."
+            aria-label="ความคิดเห็นใหม่"
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) void handleSubmitComment();
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => void handleSubmitComment()}
+            disabled={isSubmitting || !newComment.trim()}
+            className="prs-btn prs-btn-primary"
+          >
+            {isSubmitting ? <><span className="prs-spinner" /> กำลังส่ง</> : 'ส่งความคิดเห็น'}
+          </button>
+          <span>กด Ctrl+Enter เพื่อส่ง</span>
+        </div>
+      ) : (
+        <div className="prs-viewer-login-note">
+          <a href="/?login=required">เข้าสู่ระบบ</a> เพื่อแสดงความคิดเห็น
+        </div>
+      )}
+    </div>
+  );
+
   if (isLoading) {
     return (
-      <div className="paper-bg prs-app" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh' }}>
-        <div style={{ textAlign: 'center', color: 'var(--sub)' }}>
-          <span className="prs-spinner" style={{ width: 24, height: 24 }} />
-          <div style={{ marginTop: 12 }}>กำลังโหลด...</div>
-        </div>
-      </div>
+      <main className="prs-viewer-state" aria-live="polite">
+        <span className="prs-spinner" />
+        <p>กำลังเปิดงานนำเสนอ...</p>
+      </main>
     );
   }
 
   if (error) {
     return (
-      <div className="paper-bg prs-app" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh' }}>
-        <div style={{ textAlign: 'center' }}>
-          <div style={{ fontSize: 18, fontWeight: 600, marginBottom: 8, color: 'var(--coral)' }}>{error}</div>
-          <a href="/" className="prs-btn prs-btn-ghost">← กลับหน้าหลัก</a>
-        </div>
-      </div>
+      <main className="prs-viewer-state">
+        <h1>{error}</h1>
+        <p>ลิงก์อาจหมดอายุ หรือคุณอาจไม่มีสิทธิ์เข้าถึงงานนี้</p>
+        <a href="/" className="prs-btn prs-btn-primary"><ChevronLeft aria-hidden="true" /> กลับหน้าหลัก</a>
+      </main>
     );
   }
 
-  const currentQuizAnswer = currentSlide ? quizAnswers[currentSlide.slide_number] : undefined;
-  const isQuizSlide = currentSlide?.slide_type === 'quiz';
-  const quizOptions: ReadonlyArray<'A' | 'B' | 'C' | 'D'> = ['A', 'B', 'C', 'D'];
-
   return (
     <>
-      <div style={{ display: 'flex', flexDirection: 'column', height: '100vh', background: 'var(--paper)', overflow: 'hidden' }}>
-        {/* Header */}
-        <header style={{ height: 48, borderBottom: '1px solid var(--line)', display: 'flex', alignItems: 'center', padding: '0 16px', gap: 12, flexShrink: 0, background: 'var(--surface)' }}>
-          <a href="/" style={{ fontSize: 13, color: 'var(--sub)', textDecoration: 'none' }}>← PRS Slide</a>
-          <span style={{ color: 'var(--line)' }}>|</span>
-          <span style={{ fontWeight: 600, fontSize: 14, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{meta?.title}</span>
-          <span style={{ fontSize: 12, color: 'var(--sub)' }}>{currentIndex + 1} / {slides.length}</span>
-
-          {/* Presenter button — everyone */}
-          <button type="button" onClick={() => setIsPresenting(true)} className="prs-btn prs-btn-ghost prs-btn-sm" title="โหมดนำเสนอ (กด F)">
-            ▶ นำเสนอ
-          </button>
-
-          {/* QR code — owner only */}
-          {isOwner && (
-            <button type="button" onClick={handleShowQR} disabled={qrLoading} className="prs-btn prs-btn-ghost prs-btn-sm" title="QR Code">
-              {qrLoading ? <span className="prs-spinner" /> : '📱 QR'}
-            </button>
-          )}
-
-          {/* Delete — owner only */}
-          {isOwner && (
-            <button type="button" onClick={handleDelete} disabled={isDeleting} className="prs-btn prs-btn-ghost prs-btn-sm" title="ลบ" style={{ color: 'var(--coral)' }}>
-              {isDeleting ? <span className="prs-spinner" /> : '🗑 ลบ'}
-            </button>
-          )}
-        </header>
-
-        {/* Body: strip | slide | comments */}
-        <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
-          {/* Strip (slide thumbnails) */}
-          <div style={{ width: 88, borderRight: '1px solid var(--line)', overflowY: 'auto', flexShrink: 0, background: 'var(--surface)', display: 'flex', flexDirection: 'column' }}>
-            {/* Bookmark filter toggle */}
-            {isLoggedIn && (
-              <button
-                type="button"
-                onClick={() => setBookmarkFilter((v) => !v)}
-                style={{
-                  fontSize: 10, padding: '6px 4px', border: 'none', background: 'transparent', cursor: 'pointer',
-                  color: bookmarkFilter ? 'var(--amber, #D98A1F)' : 'var(--sub)', borderBottom: '1px solid var(--line)',
-                }}
-                title="กรองเฉพาะ bookmark"
-              >
-                {bookmarkFilter ? '📌 บุ๊กมาร์ก' : '📌 ทั้งหมด'}
-              </button>
-            )}
-
-            <div style={{ padding: '8px 6px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {displayedSlides.length === 0 ? (
-                <div style={{ fontSize: 10, color: 'var(--sub)', textAlign: 'center', padding: 12 }}>
-                  ยังไม่มี bookmark
-                </div>
-              ) : displayedSlides.map((slide) => {
-                const i = slides.findIndex((s) => s.id === slide.id);
-                const isBookmarked = bookmarkedSlides.has(slide.slide_number);
-                return (
-                  <button
-                    key={slide.id}
-                    type="button"
-                    onClick={() => setCurrentIndex(i)}
-                    style={{
-                      display: 'block', width: '100%', aspectRatio: '16/9', borderRadius: 4, overflow: 'hidden', border: '2px solid',
-                      borderColor: i === currentIndex ? 'var(--primary)' : 'transparent',
-                      cursor: 'pointer', padding: 0, position: 'relative', background: 'var(--paper)',
-                    }}
-                  >
-                    {slide.image_base64 ? (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img src={`data:image/png;base64,${slide.image_base64}`} alt={slide.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} draggable={false} />
-                    ) : (
-                      <div style={{ width: '100%', height: '100%', background: 'var(--surface)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 10, color: 'var(--sub)' }}>
-                        {slide.slide_number}
-                      </div>
-                    )}
-                    <span style={{ position: 'absolute', bottom: 2, left: 2, fontSize: 9, color: 'white', background: 'rgba(0,0,0,0.5)', borderRadius: 2, padding: '0 3px' }}>
-                      {slide.slide_number}
-                    </span>
-                    {/* Bookmark icon overlay (logged in only) */}
-                    {isLoggedIn && (
-                      <span
-                        onClick={(e) => { e.stopPropagation(); handleToggleBookmark(slide.slide_number); }}
-                        style={{
-                          position: 'absolute', top: 2, right: 2, fontSize: 11, cursor: 'pointer',
-                          color: isBookmarked ? 'var(--amber, #D98A1F)' : 'rgba(255,255,255,0.5)',
-                          textShadow: '0 0 2px rgba(0,0,0,0.6)', lineHeight: 1,
-                        }}
-                        title={isBookmarked ? 'ลบ bookmark' : 'เพิ่ม bookmark'}
-                      >
-                        📌
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
+      <div className="prs-viewer">
+        <header className="prs-viewer-header">
+          <a href="/" className="prs-viewer-brand"><ChevronLeft aria-hidden="true" /> PRS Slide</a>
+          <div className="prs-viewer-title-group">
+            <strong>{meta?.title}</strong>
+            <span>{currentIndex + 1} / {slides.length}</span>
           </div>
 
-          {/* Main slide view */}
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24, overflow: 'hidden', gap: 16 }}>
+          <div className="prs-viewer-mobile-actions">
+            <button type="button" className="prs-icon-btn prs-viewer-slides-trigger" onClick={() => setMobilePanel('slides')} aria-label="เปิดรายการสไลด์">
+              <PanelLeft aria-hidden="true" />
+            </button>
+            <button type="button" className="prs-icon-btn" onClick={() => setMobilePanel('comments')} aria-label="เปิดความคิดเห็น">
+              <MessageSquare aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="prs-viewer-actions">
+            <ThemeToggle />
+            <button type="button" onClick={() => setIsPresenting(true)} className="prs-btn prs-btn-primary prs-btn-sm" aria-label="เริ่มโหมดนำเสนอ">
+              <Play aria-hidden="true" /><span className="prs-viewer-action-label">นำเสนอ</span>
+            </button>
+          {isOwner && (
+            <button type="button" onClick={() => void handleShowQR()} disabled={qrLoading} className="prs-icon-btn" aria-label="สร้าง QR code">
+              {qrLoading ? <span className="prs-spinner" /> : <QrCode aria-hidden="true" />}
+            </button>
+          )}
+          {isOwner && (
+            <button type="button" onClick={() => void handleDelete()} disabled={isDeleting} className="prs-icon-btn prs-viewer-delete" aria-label="ลบงานนำเสนอ">
+              {isDeleting ? <span className="prs-spinner" /> : <Trash2 aria-hidden="true" />}
+            </button>
+          )}
+          </div>
+        </header>
+
+        {actionError && <div className="prs-viewer-error" role="alert">{actionError}</div>}
+
+        <div className="prs-viewer-body">
+          <aside className="prs-viewer-rail" aria-label="รายการสไลด์">{renderSlideRail()}</aside>
+
+          <main className="prs-viewer-canvas">
+            <div className={`prs-viewer-slide-frame ${isQuizSlide ? 'is-quiz' : ''}`}>
             {currentSlide?.image_base64 ? (
               /* eslint-disable-next-line @next/next/no-img-element */
               <img
                 src={`data:image/png;base64,${currentSlide.image_base64}`}
                 alt={currentSlide.title}
-                style={{ maxWidth: '100%', maxHeight: isQuizSlide ? 'calc(100vh - 320px)' : 'calc(100vh - 200px)', objectFit: 'contain', borderRadius: 8, boxShadow: '0 8px 32px rgba(0,0,0,0.12)' }}
+                className="prs-viewer-slide-image"
                 draggable={false}
               />
             ) : (
-              <div style={{ width: '100%', aspectRatio: '16/9', maxHeight: 'calc(100vh - 200px)', background: 'var(--surface)', borderRadius: 8, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--sub)' }}>
+              <div className="prs-viewer-slide-placeholder">
                 {currentSlide?.title ?? 'ไม่มีภาพ'}
               </div>
             )}
+            </div>
 
-            {/* Quiz interactive answer buttons */}
             {isQuizSlide && !isPresenting && (
-              <div style={{ width: '100%', maxWidth: 600 }}>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <section className="prs-viewer-quiz" aria-label="คำตอบแบบทดสอบ">
+                <div className="prs-viewer-quiz-options">
                   {quizOptions.map((opt) => {
                     const color = QUIZ_COLORS[opt];
                     const isMyAnswer = currentQuizAnswer?.answer === opt;
@@ -445,40 +544,34 @@ export default function PresentationViewPage({
                         type="button"
                         disabled={answered}
                         onClick={() => handleQuizAnswer(opt)}
-                        style={{
-                          padding: '12px 16px', borderRadius: 8, border: `2px solid ${border}`,
-                          background: bg, color: answered && !isCorrectAnswer && !isMyAnswer ? 'var(--sub)' : color.color,
-                          fontWeight: 600, fontSize: 14, cursor: answered ? 'default' : 'pointer',
-                          textAlign: 'left', display: 'flex', alignItems: 'center', gap: 8,
-                        }}
+                        className="prs-viewer-quiz-option"
+                        style={{ borderColor: border, background: bg, color: answered && !isCorrectAnswer && !isMyAnswer ? 'var(--sub)' : color.color }}
                       >
-                        <span style={{ fontSize: 16, fontWeight: 700 }}>{opt}</span>
-                        {answered && isCorrectAnswer && <span style={{ marginLeft: 'auto', color: 'var(--mint, #1B9E75)' }}>✓</span>}
-                        {answered && isMyAnswer && !isCorrectAnswer && <span style={{ marginLeft: 'auto', color: 'var(--coral)' }}>✗</span>}
+                        <span>{opt}</span>
+                        {answered && isCorrectAnswer && <span className="prs-quiz-correct">ถูก</span>}
+                        {answered && isMyAnswer && !isCorrectAnswer && <span className="prs-quiz-wrong">ผิด</span>}
                       </button>
                     );
                   })}
                 </div>
                 {currentQuizAnswer && (
-                  <div style={{ marginTop: 10, textAlign: 'center', fontSize: 13, fontWeight: 600,
-                    color: currentQuizAnswer.isCorrect ? 'var(--mint, #1B9E75)' : 'var(--coral)' }}>
+                  <div className={currentQuizAnswer.isCorrect ? 'prs-quiz-result is-correct' : 'prs-quiz-result is-wrong'} role="status">
                     {currentQuizAnswer.isCorrect
-                      ? '✓ ถูกต้อง!'
-                      : `✗ ผิด — เฉลย: ${currentQuizAnswer.correctAnswer ?? '?'}`}
+                      ? 'ถูกต้อง'
+                      : `คำตอบที่ถูกคือ ${currentQuizAnswer.correctAnswer ?? '?'}`}
                   </div>
                 )}
-              </div>
+              </section>
             )}
 
-            {/* Nav buttons */}
-            <div className="prs-row" style={{ gap: 12 }}>
+            <nav className="prs-viewer-navigation" aria-label="เปลี่ยนสไลด์">
               <button
                 type="button"
                 onClick={() => setCurrentIndex((i) => Math.max(0, i - 1))}
                 disabled={currentIndex === 0}
                 className="prs-btn prs-btn-ghost"
               >
-                ← ก่อนหน้า
+                <ChevronLeft aria-hidden="true" /> ก่อนหน้า
               </button>
               <span style={{ fontSize: 13, color: 'var(--sub)', alignSelf: 'center' }}>
                 {currentIndex + 1} / {slides.length}
@@ -489,98 +582,49 @@ export default function PresentationViewPage({
                 disabled={currentIndex === slides.length - 1}
                 className="prs-btn prs-btn-ghost"
               >
-                ถัดไป →
+                ถัดไป <ChevronRight aria-hidden="true" />
               </button>
-            </div>
-          </div>
+            </nav>
+          </main>
 
-          {/* Comments panel */}
-          <div style={{ width: 280, borderLeft: '1px solid var(--line)', display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
-            <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--line)', fontWeight: 600, fontSize: 13, background: 'var(--surface)' }}>
-              💬 คอมเมนต์สไลด์ {currentSlide?.slide_number ?? '-'}
-              <span style={{ marginLeft: 6, fontSize: 11, color: 'var(--sub)', fontWeight: 400 }}>{comments.length} ความเห็น</span>
-            </div>
-
-            {/* Comments list */}
-            <div style={{ flex: 1, overflowY: 'auto', padding: '8px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {comments.length === 0 ? (
-                <div style={{ color: 'var(--sub)', fontSize: 12, textAlign: 'center', marginTop: 20 }}>
-                  ยังไม่มีความเห็น
-                </div>
-              ) : (
-                comments.map((c) => (
-                  <div key={c.id} style={{ fontSize: 13 }}>
-                    <div className="prs-row" style={{ gap: 6, alignItems: 'center', marginBottom: 2 }}>
-                      {c.user_avatar ? (
-                        /* eslint-disable-next-line @next/next/no-img-element */
-                        <img src={c.user_avatar} alt={c.user_name} style={{ width: 18, height: 18, borderRadius: '50%', objectFit: 'cover' }} />
-                      ) : (
-                        <span style={{ width: 18, height: 18, borderRadius: '50%', background: 'var(--surface)', display: 'inline-block', textAlign: 'center', fontSize: 10, lineHeight: '18px' }}>👤</span>
-                      )}
-                      <span style={{ fontWeight: 600, fontSize: 12 }}>{c.user_name}</span>
-                      <span style={{ color: 'var(--sub)', fontSize: 11, marginLeft: 'auto' }}>{relativeTime(c.created_at)}</span>
-                    </div>
-                    <div style={{ paddingLeft: 24, color: 'var(--ink)', lineHeight: 1.5 }}>{c.content}</div>
-                  </div>
-                ))
-              )}
-              <div ref={commentsEndRef} />
-            </div>
-
-            {/* Comment input */}
-            {isLoggedIn ? (
-              <div style={{ padding: 12, borderTop: '1px solid var(--line)', background: 'var(--surface)' }}>
-                <textarea
-                  className="prs-textarea"
-                  rows={3}
-                  value={newComment}
-                  onChange={(e) => setNewComment(e.target.value)}
-                  placeholder="พิมพ์ความเห็น..."
-                  style={{ fontSize: 12, resize: 'none', marginBottom: 8 }}
-                  onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) handleSubmitComment(); }}
-                />
-                <button
-                  type="button"
-                  onClick={handleSubmitComment}
-                  disabled={isSubmitting || !newComment.trim()}
-                  className="prs-btn prs-btn-coral"
-                  style={{ width: '100%' }}
-                >
-                  {isSubmitting ? <span className="prs-spinner" /> : 'ส่งความเห็น'}
-                </button>
-                <div style={{ fontSize: 10, color: 'var(--sub)', textAlign: 'center', marginTop: 4 }}>Ctrl+Enter เพื่อส่ง</div>
-              </div>
-            ) : (
-              <div style={{ padding: 12, borderTop: '1px solid var(--line)', textAlign: 'center', fontSize: 12, color: 'var(--sub)' }}>
-                <a href="/?login=required" style={{ color: 'var(--primary)' }}>เข้าสู่ระบบ</a> เพื่อแสดงความเห็น
-              </div>
-            )}
-          </div>
+          <aside className="prs-viewer-comments" aria-label="ความคิดเห็น">{renderCommentsPanel()}</aside>
         </div>
       </div>
 
-      {/* QR modal */}
-      {qrDataUrl && (
-        <div
-          onClick={(e) => { if (e.target === e.currentTarget) setQrDataUrl(null); }}
-          style={{
-            position: 'fixed', inset: 0, zIndex: 1000, background: 'rgba(0,0,0,0.45)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 16,
-          }}
-        >
-          <div className="prs-card prs-pop-in" style={{ width: '100%', maxWidth: 380, padding: 24, textAlign: 'center' }}>
-            <div className="prs-row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-              <span style={{ fontWeight: 700, fontSize: 15 }}>📱 สแกน QR เพื่อเปิด</span>
-              <button type="button" onClick={() => setQrDataUrl(null)} className="prs-btn prs-btn-ghost prs-btn-sm" style={{ padding: '2px 8px' }}>✕</button>
-            </div>
+      <AppDialog
+        open={mobilePanel === 'slides'}
+        onOpenChange={(open) => setMobilePanel(open ? 'slides' : null)}
+        title="รายการสไลด์"
+        className="prs-viewer-sheet"
+        viewportClassName="prs-viewer-sheet-viewport"
+      >
+        {renderSlideRail()}
+      </AppDialog>
+
+      <AppDialog
+        open={mobilePanel === 'comments'}
+        onOpenChange={(open) => setMobilePanel(open ? 'comments' : null)}
+        title="ความคิดเห็น"
+        className="prs-viewer-sheet"
+        viewportClassName="prs-viewer-sheet-viewport"
+      >
+        {renderCommentsPanel()}
+      </AppDialog>
+
+      <AppDialog
+        open={!!qrDataUrl}
+        onOpenChange={(open) => { if (!open) setQrDataUrl(null); }}
+        title="สแกน QR เพื่อเปิด"
+        description="ทุกคนที่สแกน QR นี้จะเปิดดูงานนำเสนอได้"
+        className="prs-qr-dialog"
+      >
+        {qrDataUrl && (
+          <div className="prs-qr-content">
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={qrDataUrl} alt="QR Code" style={{ width: 256, height: 256, marginInline: 'auto', display: 'block' }} />
-            <p style={{ fontSize: 12, color: 'var(--sub)', marginTop: 12 }}>
-              ใครก็ตามที่สแกน QR นี้สามารถดู presentation ได้
-            </p>
+            <img src={qrDataUrl} alt="QR code สำหรับเปิดงานนำเสนอ" />
           </div>
-        </div>
-      )}
+        )}
+      </AppDialog>
 
       {/* Fullscreen Presenter overlay */}
       {isPresenting && currentSlide && (

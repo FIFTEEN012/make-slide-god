@@ -1,50 +1,28 @@
 import { NextRequest } from 'next/server';
+import { getApiAccess } from '@/lib/api-auth';
+import { bufferToBase64, formatSSE, sanitizeFileName } from '@/lib/file-utils';
 import { generateSlideImage } from '@/lib/image-generator';
+import { VALID_IMAGE_MODEL_IDS, DEFAULT_IMAGE_MODEL_ID } from '@/lib/models';
 import { buildPptx } from '@/lib/ppt-generator';
-import { formatSSE, bufferToBase64, sanitizeFileName } from '@/lib/file-utils';
-import type { SSEEvent, PresentationPlan } from '@/types';
-import {
-  VALID_IMAGE_MODEL_IDS,
-  DEFAULT_IMAGE_MODEL_ID,
-} from '@/lib/models';
+import { getRequestOpenAIApiKey } from '@/lib/request-openai';
+import { isPresentationPlan } from '@/lib/presentation-validation';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
+import type { PresentationPlan, SSEEvent } from '@/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
 
-// Number of slides generated concurrently per batch
 const CONCURRENCY = 3;
 
-function isValidPlan(plan: unknown): plan is PresentationPlan {
-  if (!plan || typeof plan !== 'object') return false;
-  const p = plan as Record<string, unknown>;
-  return (
-    typeof p.presentationTitle === 'string' &&
-    p.presentationTitle.length > 0 &&
-    typeof p.theme === 'object' &&
-    Array.isArray(p.slides) &&
-    p.slides.length > 0 &&
-    p.slides.every(
-      (s) =>
-        s &&
-        typeof s === 'object' &&
-        typeof (s as Record<string, unknown>).slideNumber === 'number' &&
-        typeof (s as Record<string, unknown>).title === 'string' &&
-        typeof (s as Record<string, unknown>).imagePrompt === 'string',
-    )
-  );
-}
-
 export async function POST(request: NextRequest) {
-  // Rate limit: 5 generate-images / 10 min per IP (image gen is expensive)
   const ip = getClientIp(request);
   const rl = checkRateLimit(`generate-images:${ip}`, 5, 10 * 60 * 1000);
   if (!rl.ok) {
     return new Response(
       formatSSE({
         type: 'error',
-        message: `เกินขีดจำกัด ${rl.limit} ครั้ง/10 นาที กรุณารอ ${rl.retryAfterSec} วินาที`,
+        message: `Rate limit exceeded: ${rl.limit} requests / 10 minutes. Retry in ${rl.retryAfterSec}s.`,
       }),
       {
         status: 429,
@@ -59,33 +37,41 @@ export async function POST(request: NextRequest) {
   let body: {
     plan?: unknown;
     imageModel?: unknown;
+    openaiApiKey?: unknown;
+    openai_api_key?: unknown;
   };
   try {
     body = await request.json();
   } catch {
+    return new Response(formatSSE({ type: 'error', message: 'Invalid JSON in request body' }), {
+      status: 400,
+      headers: { 'Content-Type': 'text/event-stream' },
+    });
+  }
+
+  if (!isPresentationPlan(body.plan)) {
     return new Response(
-      formatSSE({ type: 'error', message: 'Invalid JSON in request body' }),
+      formatSSE({ type: 'error', message: 'Invalid plan payload. Generate a plan again and retry.' }),
       { status: 400, headers: { 'Content-Type': 'text/event-stream' } },
     );
   }
 
-  if (!isValidPlan(body?.plan)) {
-    return new Response(
-      formatSSE({ type: 'error', message: 'ข้อมูล plan ไม่ถูกต้อง กรุณาวางแผนใหม่อีกครั้ง' }),
-      { status: 400, headers: { 'Content-Type': 'text/event-stream' } },
+  const access = await getApiAccess(request);
+  if (!access) {
+    return Response.json(
+      { error: 'Unauthorized. Sign in or provide x-api-key / Authorization: Bearer <API_ACCESS_KEY>.' },
+      { status: 401 },
     );
   }
 
   const plan = body.plan as PresentationPlan;
-
-  const rawImageModel = body?.imageModel;
-  const imageModel: string =
-    typeof rawImageModel === 'string' && VALID_IMAGE_MODEL_IDS.includes(rawImageModel)
-      ? rawImageModel
+  const imageModel =
+    typeof body.imageModel === 'string' && VALID_IMAGE_MODEL_IDS.includes(body.imageModel)
+      ? body.imageModel
       : DEFAULT_IMAGE_MODEL_ID;
+  const openaiApiKey = getRequestOpenAIApiKey(request, body);
 
   const encoder = new TextEncoder();
-
   const stream = new ReadableStream({
     async start(controller) {
       const enqueue = (event: SSEEvent) => {
@@ -98,7 +84,6 @@ export async function POST(request: NextRequest) {
 
       try {
         const totalSlides = plan.slides.length;
-        // Pre-allocate in slide-number order so buildPptxWithText gets the right sequence
         const slideResults: Array<{ imageBase64: string; speakerNotes?: string } | null> =
           new Array(totalSlides).fill(null);
         let completedCount = 0;
@@ -106,38 +91,34 @@ export async function POST(request: NextRequest) {
         enqueue({
           type: 'progress',
           step: 'images',
-          detail: `กำลังสร้างภาพ 0/${totalSlides} สไลด์...`,
+          detail: `Generating images 0/${totalSlides}...`,
           percent: 0,
         });
 
-        // ── Parallel batched image generation ─────────────────────────────────
         for (let batchStart = 0; batchStart < totalSlides; batchStart += CONCURRENCY) {
           const batch = plan.slides.slice(batchStart, batchStart + CONCURRENCY);
-
           const batchResults = await Promise.allSettled(
             batch.map(async (slide) => {
               const generated = await generateSlideImage(
                 slide.imagePrompt,
                 imageModel,
                 plan.theme.visualStyle,
+                openaiApiKey,
               );
 
-              const idx = slide.slideNumber - 1;
-              slideResults[idx] = {
+              slideResults[slide.slideNumber - 1] = {
                 imageBase64: generated.imageBase64,
                 speakerNotes: slide.speakerNotes,
               };
 
               completedCount++;
               const percent = Math.round((completedCount / totalSlides) * 85);
-
               enqueue({
                 type: 'progress',
                 step: 'images',
-                detail: `สร้างภาพเสร็จ ${completedCount}/${totalSlides}: ${slide.title}`,
+                detail: `Generated ${completedCount}/${totalSlides}: ${slide.title}`,
                 percent,
               });
-
               enqueue({
                 type: 'slide_ready',
                 slideNumber: slide.slideNumber,
@@ -151,39 +132,37 @@ export async function POST(request: NextRequest) {
             }),
           );
 
-          // Fail fast if any slide in this batch errored
-          const failed = batchResults.find((r) => r.status === 'rejected');
+          const failed = batchResults.find((result) => result.status === 'rejected');
           if (failed && failed.status === 'rejected') {
-            throw failed.reason instanceof Error
-              ? failed.reason
-              : new Error(String(failed.reason));
+            throw failed.reason instanceof Error ? failed.reason : new Error(String(failed.reason));
           }
         }
 
-        // ── Build PPTX with editable text layers ──────────────────────────────
         enqueue({
           type: 'progress',
           step: 'building',
-          detail: 'กำลังสร้างไฟล์ PowerPoint...',
+          detail: 'Building PowerPoint...',
           percent: 92,
         });
 
-        const slidesWithText = plan.slides.map((slide, i) => ({
-          imageBase64: slideResults[i]?.imageBase64 ?? '',
+        const slidesWithImages = plan.slides.map((slide, index) => ({
+          imageBase64: slideResults[index]?.imageBase64 ?? '',
+          slideType: slide.slideType,
+          title: slide.title,
+          bulletPoints: slide.bulletPoints,
           speakerNotes: slide.speakerNotes,
         }));
 
-        const buffer = await buildPptx(plan.presentationTitle, slidesWithText);
+        const buffer = await buildPptx(plan.presentationTitle, slidesWithImages);
         const pptxBase64 = await bufferToBase64(buffer);
         const fileName = `${sanitizeFileName(plan.presentationTitle)}.pptx`;
 
         enqueue({
           type: 'progress',
           step: 'complete',
-          detail: 'เสร็จสมบูรณ์!',
+          detail: 'Complete!',
           percent: 100,
         });
-
         enqueue({
           type: 'complete',
           pptxBase64,
@@ -194,8 +173,7 @@ export async function POST(request: NextRequest) {
           imageQualityId: 'low',
         });
       } catch (error) {
-        const message =
-          error instanceof Error ? error.message : 'เกิดข้อผิดพลาดที่ไม่ทราบสาเหตุ';
+        const message = error instanceof Error ? error.message : 'Unknown error';
         enqueue({ type: 'error', message });
       } finally {
         controller.close();

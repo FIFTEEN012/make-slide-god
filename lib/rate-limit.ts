@@ -1,4 +1,5 @@
 import type { NextRequest } from 'next/server';
+import { env } from './env';
 
 interface Bucket {
   count: number;
@@ -22,6 +23,10 @@ export interface RateLimitResult {
   limit: number;
   remaining: number;
   retryAfterSec: number;
+}
+
+export interface RateLimiter {
+  check(key: string, limit: number, windowMs: number): RateLimitResult;
 }
 
 export function checkRateLimit(
@@ -52,9 +57,11 @@ export function checkRateLimit(
 }
 
 export function getClientIp(request: NextRequest): string {
-  const fwd = request.headers.get('x-forwarded-for');
-  if (fwd) return fwd.split(',')[0].trim();
-  const real = request.headers.get('x-real-ip');
-  if (real) return real.trim();
-  return 'unknown';
+  if (env.TRUST_PROXY_HEADERS) {
+    const fwd = request.headers.get('x-forwarded-for');
+    if (fwd) return fwd.split(',')[0].trim();
+    const real = request.headers.get('x-real-ip');
+    if (real) return real.trim();
+  }
+  return 'local';
 }

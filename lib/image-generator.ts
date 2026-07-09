@@ -1,4 +1,17 @@
-import { openai } from './openai';
+import { getOpenAIClient } from './openai';
+
+interface StructuredResponseText {
+  text?: string;
+}
+
+interface StructuredResponseContent {
+  content?: StructuredResponseText[];
+}
+
+interface StructuredResponse {
+  output_text?: string;
+  output?: StructuredResponseContent[];
+}
 
 // Global style is placed FIRST so the image model treats it as the primary constraint.
 // The slide-specific prompt only describes content/composition, never style or colours.
@@ -28,6 +41,7 @@ function detectLanguageHint(text: string): 'thai' | 'english' {
 async function assessImageReadability(
   imageBase64: string,
   language: 'thai' | 'english',
+  openaiApiKey?: string,
 ): Promise<{ passed: boolean; score: number }> {
   const schema = {
     type: 'object' as const,
@@ -40,8 +54,7 @@ async function assessImageReadability(
   };
 
   try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const response = await openai.responses.create({
+    const request = {
       model: 'gpt-4.1-mini',
       input: [
         {
@@ -66,13 +79,14 @@ async function assessImageReadability(
           schema,
         },
       },
-    } as any);
+    } as unknown as Parameters<ReturnType<typeof getOpenAIClient>['responses']['create']>[0];
+
+    const response = await getOpenAIClient(openaiApiKey).responses.create(request) as StructuredResponse;
 
     const outputText =
       typeof response.output_text === 'string'
         ? response.output_text
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        : (response as any).output?.[0]?.content?.[0]?.text ?? '';
+        : response.output?.[0]?.content?.[0]?.text ?? '';
 
     if (!outputText) return { passed: true, score: 80 };
     const parsed = JSON.parse(outputText) as { score: number; passed: boolean };
@@ -89,6 +103,7 @@ export async function generateSlideImage(
   imagePrompt: string,
   imageModel: string = 'gpt-image-2',
   globalStyle?: string,
+  openaiApiKey?: string,
 ): Promise<{ imageBase64: string }> {
   const language = detectLanguageHint(imagePrompt);
   let bestImage = '';
@@ -100,8 +115,7 @@ export async function generateSlideImage(
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const enhancedPrompt = IMAGE_PROMPT_WRAPPER(imagePrompt, attempt, globalStyle);
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const response = await (openai.images.generate as any)({
+    const response = await getOpenAIClient(openaiApiKey).images.generate({
       model: imageModel,
       prompt: enhancedPrompt,
       n: 1,
@@ -113,7 +127,7 @@ export async function generateSlideImage(
     if (!b64) continue;
 
     const assessment = autoRetry
-      ? await assessImageReadability(b64, language)
+      ? await assessImageReadability(b64, language, openaiApiKey)
       : { passed: true, score: 100 };
 
     if (assessment.score > bestScore) {

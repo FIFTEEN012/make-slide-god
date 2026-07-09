@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { parseDocument } from '@/lib/doc-parser';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
+import { MAX_FILE_SIZE_BYTES } from '@/lib/presentation-validation';
 
 export const runtime = 'nodejs';
-
-const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
 
 export async function POST(request: NextRequest) {
   const ip = getClientIp(request);
@@ -24,11 +23,10 @@ export async function POST(request: NextRequest) {
   }
 
   const file = formData.get('file');
-  if (!file || !(file instanceof File)) {
-    return NextResponse.json({ error: 'ไม่พบไฟล์ที่อัพโหลด' }, { status: 400 });
+  if (!(file instanceof File)) {
+    return NextResponse.json({ error: 'ไม่พบไฟล์ที่อัปโหลด' }, { status: 400 });
   }
-
-  if (file.size > MAX_FILE_SIZE) {
+  if (file.size > MAX_FILE_SIZE_BYTES) {
     return NextResponse.json({ error: 'ไฟล์มีขนาดใหญ่เกินไป (สูงสุด 10 MB)' }, { status: 400 });
   }
 
@@ -43,8 +41,8 @@ export async function POST(request: NextRequest) {
       fileName: result.fileName,
       fileType: result.fileType,
     });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : 'ไม่สามารถอ่านไฟล์ได้';
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'ไม่สามารถอ่านไฟล์ได้';
     return NextResponse.json({ error: message }, { status: 422 });
   }
 }

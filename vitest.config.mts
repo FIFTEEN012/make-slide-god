@@ -7,5 +7,6 @@ export default defineConfig({
   test: {
     environment: 'node',
     clearMocks: true,
+    exclude: ['e2e/**', 'node_modules/**', '.next/**'],
   },
 });

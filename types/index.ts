@@ -80,6 +80,40 @@ export interface SlidePreview {
   speakerNotes?: string;
 }
 
+export interface ContextualSlideText {
+  slideNumber: number;
+  slideType: SlideType;
+  title: string;
+  bulletPoints: string[];
+  speakerNotes?: string;
+}
+
+export type RegenerateSlideRequest =
+  | {
+      action?: 'regenerate-image';
+      slideNumber: number;
+      imagePrompt: string;
+      imageModel: string;
+      visualStyle: string;
+      presentationTitle: string;
+      slides: SlidePreview[];
+    }
+  | {
+      action: 'insert-contextual';
+      prompt: string;
+      insertAfterSlideNumber: number;
+      presentationTitle: string;
+      visualStyle: string;
+      languageModel: string;
+      imageModel: string;
+      slides: ContextualSlideText[];
+    };
+
+export interface ContextualInsertResponse {
+  candidate: SlidePreview;
+  insertAfterSlideNumber: number;
+}
+
 export interface ProgressStep {
   id: string;
   label: string;

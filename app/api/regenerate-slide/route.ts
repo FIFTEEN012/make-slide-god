@@ -1,107 +1,130 @@
 import { NextRequest } from 'next/server';
-import { generateSlideImage } from '@/lib/image-generator';
-import { buildPptx } from '@/lib/ppt-generator';
+import { getApiAccess } from '@/lib/api-auth';
+import { planContextualSlide } from '@/lib/contextual-slide';
 import { bufferToBase64, sanitizeFileName } from '@/lib/file-utils';
+import { generateSlideImage } from '@/lib/image-generator';
 import { VALID_IMAGE_MODEL_IDS, DEFAULT_IMAGE_MODEL_ID } from '@/lib/models';
+import { buildPptx } from '@/lib/ppt-generator';
+import { getRequestOpenAIApiKey } from '@/lib/request-openai';
+import {
+  ensurePositiveInteger,
+  normalizeContextualInsertRequest,
+  normalizeImagePrompt,
+  normalizePresentationTitle,
+  normalizeSlides,
+  normalizeVisualStyle,
+  ValidationError,
+} from '@/lib/presentation-validation';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
 
 export const runtime = 'nodejs';
 export const maxDuration = 120;
 
-interface RegenerateSlide {
-  slideNumber: number;
-  slideType?: string;
-  title: string;
-  bulletPoints: string[];
-  imageBase64: string;
-  speakerNotes?: string;
-}
-
-interface RegenerateRequest {
-  slideNumber: number;
-  imagePrompt: string;
-  imageModel?: string;
-  visualStyle?: string;
-  presentationTitle: string;
-  slides: RegenerateSlide[];
-}
-
 export async function POST(request: NextRequest) {
+  let body: Record<string, unknown>;
+  try {
+    body = await request.json();
+  } catch {
+    return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
+  }
+
+  const action = body.action;
+  if (action !== undefined && action !== 'regenerate-image' && action !== 'insert-contextual') {
+    return Response.json({ error: 'Unsupported regenerate slide action' }, { status: 400 });
+  }
+
+  const isContextualInsert = action === 'insert-contextual';
   const ip = getClientIp(request);
-  const rl = checkRateLimit(`regen:${ip}`, 20, 10 * 60 * 1000);
+  const rl = checkRateLimit(
+    `${isContextualInsert ? 'contextual-insert' : 'regen'}:${ip}`,
+    isContextualInsert ? 10 : 20,
+    10 * 60 * 1000,
+  );
   if (!rl.ok) {
     return Response.json(
-      { error: `เกินขีดจำกัด ${rl.limit} ครั้ง/10 นาที กรุณารอ ${rl.retryAfterSec} วินาที` },
+      { error: `Rate limit exceeded: ${rl.limit} requests / 10 minutes. Retry in ${rl.retryAfterSec}s.` },
       { status: 429, headers: { 'Retry-After': String(rl.retryAfterSec) } },
     );
   }
 
-  let body: RegenerateRequest;
-  try {
-    body = await request.json();
-  } catch (error) {
-    console.error('JSON Parse Error in regenerate-slide:', error);
-    const errMsg = error instanceof Error ? error.message : String(error);
-    return Response.json({ error: `Invalid JSON body: ${errMsg}` }, { status: 400 });
-  }
-
-  if (!body?.presentationTitle || typeof body.presentationTitle !== 'string') {
-    return Response.json({ error: 'presentationTitle is required' }, { status: 400 });
-  }
-  if (!body?.imagePrompt || typeof body.imagePrompt !== 'string') {
-    return Response.json({ error: 'imagePrompt is required' }, { status: 400 });
-  }
-  if (!Array.isArray(body.slides) || body.slides.length === 0) {
-    return Response.json({ error: 'slides are required' }, { status: 400 });
-  }
-
-  const slideNumber = Number(body.slideNumber);
-  if (!Number.isFinite(slideNumber)) {
-    return Response.json({ error: 'slideNumber must be a number' }, { status: 400 });
-  }
-
-  const imageModel =
-    typeof body.imageModel === 'string' && VALID_IMAGE_MODEL_IDS.includes(body.imageModel)
-      ? body.imageModel
-      : DEFAULT_IMAGE_MODEL_ID;
-
-
-
-  const targetIndex = body.slides.findIndex((s) => s.slideNumber === slideNumber);
-  if (targetIndex < 0) {
-    return Response.json({ error: 'slideNumber not found in slides' }, { status: 400 });
+  const access = await getApiAccess(request);
+  if (!access) {
+    return Response.json(
+      { error: 'Unauthorized. Sign in or provide x-api-key / Authorization: Bearer <API_ACCESS_KEY>.' },
+      { status: 401 },
+    );
   }
 
   try {
-    const visualStyle = typeof body.visualStyle === 'string' ? body.visualStyle : undefined;
+    const openaiApiKey = getRequestOpenAIApiKey(request, body);
+    if (isContextualInsert) {
+      const input = normalizeContextualInsertRequest(body);
+      const planned = await planContextualSlide({
+        ...input,
+        openaiApiKey,
+      });
+      const generated = await generateSlideImage(
+        planned.imagePrompt,
+        input.imageModel,
+        input.visualStyle || undefined,
+        openaiApiKey,
+      );
+
+      return Response.json({
+        candidate: {
+          ...planned,
+          imageBase64: generated.imageBase64,
+        },
+        insertAfterSlideNumber: input.insertAfterSlideNumber,
+      });
+    }
+
+    const presentationTitle = normalizePresentationTitle(body.presentationTitle);
+    const imagePrompt = normalizeImagePrompt(body.imagePrompt);
+    const slides = normalizeSlides(body.slides);
+    const slideNumber = ensurePositiveInteger(body.slideNumber, 'slideNumber');
+    const visualStyle = normalizeVisualStyle(body.visualStyle);
+    const imageModel =
+      typeof body.imageModel === 'string' && VALID_IMAGE_MODEL_IDS.includes(body.imageModel)
+        ? body.imageModel
+        : DEFAULT_IMAGE_MODEL_ID;
+
+    if (!slides.some((slide) => slide.slideNumber === slideNumber)) {
+      return Response.json({ error: 'slideNumber not found in slides' }, { status: 400 });
+    }
 
     const regenerated = await generateSlideImage(
-      body.imagePrompt,
+      imagePrompt,
       imageModel,
-      visualStyle,
+      visualStyle || undefined,
+      openaiApiKey,
     );
-    const regeneratedImage = regenerated.imageBase64;
 
-    // Build image-only PPTX (text is baked into the AI-generated images)
-    const updatedSlides = body.slides
+    const updatedSlides = slides
       .slice()
       .sort((a, b) => a.slideNumber - b.slideNumber)
-      .map((s) => ({
-        imageBase64: s.slideNumber === slideNumber ? regeneratedImage : s.imageBase64,
-        speakerNotes: typeof s.speakerNotes === 'string' ? s.speakerNotes : undefined,
+      .map((slide) => ({
+        imageBase64: slide.slideNumber === slideNumber ? regenerated.imageBase64 : slide.imageBase64,
+        slideType: slide.slideType,
+        title: slide.title,
+        bulletPoints: slide.bulletPoints,
+        speakerNotes: slide.speakerNotes,
       }));
 
-    const pptxBuffer = await buildPptx(body.presentationTitle, updatedSlides);
+    const pptxBuffer = await buildPptx(presentationTitle, updatedSlides);
     const pptxBase64 = await bufferToBase64(pptxBuffer);
-    const fileName = `${sanitizeFileName(body.presentationTitle)}.pptx`;
+    const fileName = `${sanitizeFileName(presentationTitle)}.pptx`;
 
     return Response.json({
       slideNumber,
-      imageBase64: regeneratedImage,
+      imageBase64: regenerated.imageBase64,
       pptxBase64,
       fileName,
     });
   } catch (error) {
+    if (error instanceof ValidationError) {
+      return Response.json({ error: error.message }, { status: error.status });
+    }
     const message = error instanceof Error ? error.message : 'Failed to regenerate slide';
     return Response.json({ error: message }, { status: 500 });
   }

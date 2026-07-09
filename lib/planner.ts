@@ -1,4 +1,4 @@
-import { openai } from './openai';
+import { getOpenAIClient } from './openai';
 import type { PresentationPlan } from '@/types';
 import { DEFAULT_LANGUAGE_MODEL_ID } from './models';
 
@@ -139,6 +139,7 @@ export async function planPresentation(
   model: string = DEFAULT_LANGUAGE_MODEL_ID,
   documentContext?: string,
   webResearch?: string,
+  openaiApiKey?: string,
 ): Promise<PresentationPlan> {
   const countInstruction = '[SLIDE_COUNT] auto (เลือกจำนวนที่เหมาะสม 8–15 สไลด์)';
   const researchSection = webResearch?.trim()
@@ -166,7 +167,7 @@ export async function planPresentation(
     },
   };
 
-  const response = await openai.responses.create(params);
+  const response = await getOpenAIClient(openaiApiKey).responses.create(params);
 
   const outputText: string =
     typeof response.output_text === 'string'

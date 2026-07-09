@@ -1,5 +1,6 @@
 'use client';
 
+import { Check, ImageIcon, Info, Layers, LoaderCircle, X } from 'lucide-react';
 import type { ProgressStep } from '@/types';
 
 interface ProgressTrackerProps {
@@ -12,8 +13,8 @@ interface ProgressTrackerProps {
 }
 
 const STEP_ENGLISH: Record<string, string> = {
+  researching: 'Researching',
   planning: 'Planning',
-  writing: 'Writing',
   images: 'Generating Images',
   building: 'Building PPTX',
   complete: 'Complete',
@@ -21,113 +22,147 @@ const STEP_ENGLISH: Record<string, string> = {
 
 export function ProgressTracker({ steps, percent, detail, slideStreamCount = 0, totalSlides = 10, onCancel }: ProgressTrackerProps) {
   const activeStep = steps.find((s) => s.status === 'active');
-  const activeStepId = activeStep?.id ?? 'planning';
+  const safePercent = Math.min(100, Math.max(0, Math.round(Number.isFinite(percent) ? percent : 0)));
+  const displayTotalSlides = Math.max(0, Math.round(Number.isFinite(totalSlides) ? totalSlides : 0));
+  const displaySlideCount = Math.min(displayTotalSlides, Math.max(0, Math.round(Number.isFinite(slideStreamCount) ? slideStreamCount : 0)));
+  const currentDetail = detail.trim() || activeStep?.detail?.trim() || 'กำลังประมวลผลข้อมูล...';
+  const activeStepLabel = activeStep?.thaiLabel ?? 'กำลังทำงาน';
 
   return (
-    <div className="prs-card prs-progress-card prs-pop-in">
-      {/* Header */}
-      <div className="prs-progress-header">
-        <div className="prs-row" style={{ gap: 12 }}>
-          <div className="prs-progress-pulse">
-            <span className="prs-pulse-ring" />
-            <span className="prs-pulse-dot" />
+    <section className="prs-card prs-progress-card prs-pop-in" aria-labelledby="generation-progress-title">
+      <div className="prs-progress-intro">
+        <div className="prs-progress-badge" aria-label="AI กำลังทำงาน">
+          <span className="prs-progress-badge-dot" />
+          AI Is Working
+        </div>
+        <div className="prs-progress-header">
+          <h2 id="generation-progress-title" className="prs-progress-title">กำลังสร้างสไลด์ของคุณ</h2>
+          <p className="prs-progress-description">
+            PRS Slide กำลังช่วยวางโครงเรื่อง สร้างภาพประกอบ และจัดทำไฟล์ PowerPoint ให้พร้อมใช้งาน
+          </p>
+        </div>
+      </div>
+
+      <div className="prs-progress-meter">
+        <div className="prs-progress-meter-row">
+          <div className="prs-progress-percent" aria-label={`ความคืบหน้า ${safePercent} เปอร์เซ็นต์`}>
+            <span className="prs-percent-number display">{safePercent}</span>
+            <span className="prs-progress-percent-unit">%</span>
+          </div>
+          <span className="prs-progress-caption">
+            {safePercent >= 100 ? 'เสร็จสมบูรณ์' : safePercent >= 70 ? 'ใกล้เสร็จแล้ว...' : 'กำลังดำเนินการ...'}
+          </span>
+        </div>
+
+        <div
+          className="prs-progress-bar"
+          role="progressbar"
+          aria-label="ความคืบหน้าการสร้างสไลด์"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={safePercent}
+        >
+          <div className="prs-progress-bar-fill" style={{ width: `${safePercent}%` }}>
+            <span className="prs-progress-shimmer" />
+          </div>
+        </div>
+      </div>
+
+      <div className="prs-progress-stats">
+        <div className="prs-progress-stat-card" role="status" aria-live="polite">
+          <div className="prs-progress-stat-icon detail" aria-hidden="true">
+            <ImageIcon size={24} strokeWidth={2.1} />
           </div>
           <div>
-            <div className="prs-progress-title">กำลังเตรียมสไลด์ของคุณ</div>
-            <div className="prs-progress-sub mono">{detail || 'Starting up...'}</div>
+            <div className="prs-progress-stat-kicker">สถานะปัจจุบัน</div>
+            <div className="prs-progress-stat-value">{currentDetail}</div>
           </div>
         </div>
-        <div className="prs-progress-percent">
-          <span className="prs-percent-number display">{Math.round(percent)}</span>
-          <span style={{ fontSize: 18, color: 'var(--sub)', marginLeft: 2 }}>%</span>
-        </div>
+
+        {displayTotalSlides > 0 && (
+          <div className="prs-progress-stat-card">
+            <div className="prs-progress-stat-icon" aria-hidden="true">
+              <Layers size={24} strokeWidth={2.1} />
+            </div>
+            <div>
+              <div className="prs-progress-stat-kicker">ความคืบหน้า</div>
+              <div className="prs-progress-stat-value">
+                สร้างแล้ว {displaySlideCount} จาก {displayTotalSlides} สไลด์
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Progress bar */}
-      <div className="prs-progress-bar">
-        <div className="prs-progress-bar-fill" style={{ width: `${percent}%` }}>
-          <span className="prs-progress-shimmer" />
-        </div>
-      </div>
-
-      {/* Steps */}
-      <ol className="prs-progress-steps">
-        {steps.map((step) => {
-          const status = step.status; // 'done' | 'active' | 'pending'
-          return (
-            <li key={step.id} className={`prs-progress-step ${status}`}>
-              <div className="prs-step-marker">
-                {status === 'done' ? (
-                  <svg width="13" height="13" viewBox="0 0 13 13" fill="none">
-                    <path d="M2.5 6.5L5.5 9.5L10.5 3.5" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"/>
-                  </svg>
-                ) : status === 'active' ? (
-                  <span className="prs-step-loader" />
-                ) : (
-                  <span className="prs-step-dot" />
-                )}
-              </div>
-              <div className="prs-step-content">
-                <div className="prs-step-label">{step.thaiLabel}</div>
-                <div className="prs-step-english">{STEP_ENGLISH[step.id] ?? step.label}</div>
-              </div>
-              {status === 'active' && step.detail && (
-                <div className="prs-step-detail-tag">
-                  <span className="prs-typing-dots"><span /><span /><span /></span>
-                  <span style={{ fontSize: 11 }}>{step.detail.slice(0, 42)}</span>
-                </div>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-
-      {/* Slide stream meter — shown when on images step */}
-      {activeStepId === 'images' && slideStreamCount > 0 && (
+      {displayTotalSlides > 0 && (
         <div className="prs-slide-stream-meter prs-fade-in">
-          <div className="prs-row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+          <div className="prs-slide-stream-header">
             <span className="eyebrow">สไลด์ที่สร้างเสร็จแล้ว</span>
-            <span className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
-              {slideStreamCount} / {totalSlides}
-            </span>
+            <span className="mono">{displaySlideCount} / {displayTotalSlides}</span>
           </div>
           <div className="prs-stream-dots">
-            {Array.from({ length: totalSlides }).map((_, i) => (
+            {Array.from({ length: displayTotalSlides }).map((_, i) => (
               <span
                 key={i}
-                className={`prs-stream-dot ${i < slideStreamCount ? 'done' : i === slideStreamCount ? 'active' : ''}`}
+                className={`prs-stream-dot ${i < displaySlideCount ? 'done' : i === displaySlideCount ? 'active' : ''}`}
               />
             ))}
           </div>
         </div>
       )}
 
-      {/* Fun fact */}
-      <div className="prs-fun-fact" style={{ marginBottom: onCancel ? 16 : 0 }}>
-        <svg width="13" height="13" viewBox="0 0 13 13" fill="none" style={{ color: 'var(--primary)', flexShrink: 0 }}>
-          <circle cx="6.5" cy="6.5" r="5.5" stroke="currentColor" strokeWidth="1.4"/>
-          <path d="M6.5 5.5V9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"/>
-          <circle cx="6.5" cy="3.5" r="0.6" fill="currentColor"/>
-        </svg>
-        <span>
-          <strong>เคล็ดลับ:</strong> คุณสามารถแก้ไขสไลด์ทีละสไลด์หรือสั่ง regen ภาพได้หลังจากสร้างเสร็จ
-        </span>
+      <div className="prs-progress-timeline-wrap">
+        <div className="prs-progress-timeline-heading">
+          <span>ขั้นตอนการทำงาน</span>
+          <span>{activeStepLabel}</span>
+        </div>
+        <ol className="prs-progress-steps">
+          {steps.map((step) => {
+            const status = step.status;
+            return (
+              <li key={step.id} className={`prs-progress-step ${status}`}>
+                <div className="prs-step-marker" aria-hidden="true">
+                  {status === 'done' ? (
+                    <Check size={18} strokeWidth={2.8} />
+                  ) : status === 'active' ? (
+                    <LoaderCircle className="prs-step-loader" size={18} strokeWidth={2.6} />
+                  ) : (
+                    <span className="prs-step-dot" />
+                  )}
+                </div>
+                <div className="prs-step-content">
+                  <div className="prs-step-label">{step.thaiLabel}</div>
+                  <div className="prs-step-english">{STEP_ENGLISH[step.id] ?? step.label}</div>
+                </div>
+                {status === 'active' && step.detail && (
+                  <div className="prs-step-detail-tag" title={step.detail}>
+                    <span className="prs-typing-dots" aria-hidden="true"><span /><span /><span /></span>
+                    <span>{step.detail}</span>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ol>
       </div>
 
-      {/* Cancel button */}
-      {onCancel && (
-        <button
-          type="button"
-          onClick={onCancel}
-          className="prs-stop-btn"
-          title="หยุดการสร้างสไลด์และย้อนกลับ"
-        >
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
-            <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-          </svg>
-          หยุดสร้างสไลด์ทันที
-        </button>
-      )}
-    </div>
+      <div className="prs-progress-actions">
+        <p className="prs-progress-helper">
+          <Info size={17} strokeWidth={2} aria-hidden="true" />
+          ขั้นตอนนี้อาจใช้เวลาสักครู่ โดยเฉพาะเมื่อมีการสร้างภาพประกอบหลายสไลด์
+        </p>
+        {onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            className="prs-stop-btn"
+            title="ยกเลิกการสร้างสไลด์และย้อนกลับ"
+          >
+            <X className="prs-progress-cancel-icon" size={16} strokeWidth={2.5} aria-hidden="true" />
+            ยกเลิกการสร้าง
+          </button>
+        )}
+      </div>
+    </section>
   );
 }

@@ -1,6 +1,8 @@
 import { NextRequest } from 'next/server';
-import { openai } from '@/lib/openai';
+import { getOpenAIClient } from '@/lib/openai';
+import { getRequestOpenAIApiKey } from '@/lib/request-openai';
 import { checkRateLimit, getClientIp } from '@/lib/rate-limit';
+import { normalizeTtsText, ValidationError } from '@/lib/presentation-validation';
 
 export const runtime = 'nodejs';
 export const maxDuration = 30;
@@ -15,26 +17,30 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  let body: { text?: unknown };
+  let body: {
+    text?: unknown;
+    openaiApiKey?: unknown;
+    openai_api_key?: unknown;
+  };
   try {
     body = await request.json();
   } catch {
     return Response.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const text = body?.text;
-  if (!text || typeof text !== 'string' || !text.trim()) {
-    return Response.json({ error: 'text is required' }, { status: 400 });
-  }
-  if (text.length > 4096) {
-    return Response.json({ error: 'text too long (max 4096 chars)' }, { status: 400 });
+  let text: string;
+  try {
+    text = normalizeTtsText(body.text);
+  } catch (error) {
+    const message = error instanceof ValidationError ? error.message : 'Invalid JSON body';
+    return Response.json({ error: message }, { status: 400 });
   }
 
   try {
-    const mp3 = await openai.audio.speech.create({
+    const mp3 = await getOpenAIClient(getRequestOpenAIApiKey(request, body)).audio.speech.create({
       model: 'tts-1',
       voice: 'nova',
-      input: text.trim(),
+      input: text,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       response_format: 'mp3' as any,
     });
